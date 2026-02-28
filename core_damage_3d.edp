@@ -1,0 +1,253 @@
+// ----------------------------------------------------
+// 3D poroelasticity + real-gas Darcy flow (constant Z)
+// + heat conduction with boundary cooling
+// + fracture indicator via min principal stress
+// ----------------------------------------------------
+
+load "msh3"
+load "medit"
+load "iovtk"
+
+// ---------------- Mesh ----------------
+real R = 0.1;
+real H = 1.0;
+int nC = 40;
+int nLayer = 20;
+
+border Circle(t = 0, 2*pi){
+    x = R*cos(t);
+    y = R*sin(t);
+    label = 0;
+};
+
+mesh Th2 = buildmesh(Circle(nC));
+
+int[int] reftop    = [0,2];
+int[int] refbottom = [0,3];
+int[int] refside   = [0,1];
+
+mesh3 Th3 = buildlayers(Th2, nLayer, zbound=[0,H],
+                        labelmid=refside,
+                        labelup=reftop,
+                        labeldown=refbottom);
+
+// ---------------- Material parameters ----------------
+real E = 1e10;
+real nu = 0.25;
+real G = E/(2*(1+nu));
+real lambda = E*nu/((1+nu)*(1-2*nu));
+
+real alpha = 1.0;
+
+real k = 1e-17;
+real mu = 2e-5;
+real phi = 0.18;
+
+real Kcoef = k/mu;      // permeability / viscosity
+
+// ---------------- Real gas (constant Z) ----------------
+real Zgas = 0.9;
+real Mmethane = 0.016;       // kg/mol
+real Ru = 8.314;             // J/(mol K)
+real Tgasref = 382;          // K reference gas temp (constant)
+real Pgasref = 59.28e6;      // Pa reference gas pressure (constant)
+
+real Z0 = 0.9;          // reference Z
+real aP = 0.15;         // pressure sensitivity (tunable)
+real aT = -0.10;        // temperature sensitivity (tunable)
+
+func real Zfactor(real p, real T, real M)
+{
+    real Pcritical = 6894.*(709.604-M/28.96*58.718);
+    real Tcritical = (170.491+M/28.96*307.44)/1.8;
+    real Z = pow(0.4*log10(T/Tcritical)+0.73, p/Pcritical)+0.1*p/Pcritical;
+
+
+    // numerical safety
+    if (Z < 0.2) Z = 0.2;
+    if (Z > 1.5) Z = 1.5;
+
+    return Z;
+}
+
+
+func real Mgas(real p, real T, real M)
+{
+    real Z = Zfactor(p, T, M);
+    real rho = p * Mmethane / (Z * Ru * T);
+    return phi / rho;
+}
+
+
+
+// ---------------- Heat transfer ----------------
+real kth = 2.5;      // rock thermal conductivity (W/m/K)
+real rhoCp = 2.2e6;   // volumetric heat capacity (ρ * Cp)
+
+fespace Vt(Th3, P1);
+Vt T, Told, testT;
+
+// ---------------- FE spaces ----------------
+fespace Vp(Th3, P1);
+fespace Vd(Th3, P2);
+fespace Vs(Th3, P1);
+
+Vp p, pold, testp;
+Vd u1,u2,u3, v1,v2,v3;
+
+// stresses
+Vs sigxx,sigyy,sigzz,sigxy,sigyz,sigxz;
+Vs sigmax;
+Vs broken;
+
+// ---------------- Strains & stresses ----------------
+macro eps(u1,u2,u3)
+[ dx(u1), dy(u2), dz(u3),
+  (dy(u1)+dx(u2))/2,
+  (dz(u2)+dy(u3))/2,
+  (dx(u3)+dz(u1))/2 ] //
+
+macro sigmaMacro(u1,u2,u3)
+[ (lambda+2*G)*eps(u1,u2,u3)[0] + lambda*(eps(u1,u2,u3)[1] + eps(u1,u2,u3)[2]),
+  (lambda+2*G)*eps(u1,u2,u3)[1] + lambda*(eps(u1,u2,u3)[0] + eps(u1,u2,u3)[2]),
+  (lambda+2*G)*eps(u1,u2,u3)[2] + lambda*(eps(u1,u2,u3)[0] + eps(u1,u2,u3)[1]),
+  2*G*eps(u1,u2,u3)[3],
+  2*G*eps(u1,u2,u3)[4],
+  2*G*eps(u1,u2,u3)[5] ] //
+
+// ---------------- Principal stress function ----------------
+func real principalmax(real sx, real sy, real sz, real sxy, real syz, real sxz)
+{
+    real I1 = sx + sy + sz;
+    real I2 = sx*sy + sy*sz + sz*sx - (sxy*sxy + syz*syz + sxz*sxz);
+    real I3 = sx*(sy*sz - syz*syz)
+            - sxy*(sxy*sz - syz*sxz)
+            + sxz*(sxy*syz - sy*sxz);
+
+    real Q = (3*I2 - I1*I1)/9;
+    real R = (2*I1*I1*I1 - 9*I1*I2 + 27*I3)/54;
+
+    real epsilon = 1e-20;
+    real disc = -Q*Q*Q + epsilon;
+    if (disc < 0) disc = 0;
+
+    real arg = R/sqrt(disc + epsilon);
+    arg = max(-1.0, min(1.0, arg));
+
+    real theta = acos(arg);
+    real sqrtmQ = (Q < 0) ? sqrt(-Q) : 0;
+
+    real l1 = I1/3 + 2*sqrtmQ*cos(theta/3);
+    real l2 = I1/3 + 2*sqrtmQ*cos((theta+2*pi)/3);
+    real l3 = I1/3 + 2*sqrtmQ*cos((theta+4*pi)/3);
+
+    return max(l1, max(l2, l3));
+}
+
+// ---------------- Initial conditions ----------------
+real Pinit = Pgasref;
+real Tinit = Tgasref;
+
+p = Pinit;    pold = Pinit;
+T = Tinit;    Told = Tinit;
+
+// ---------------- Time stepping ----------------
+real Tfinal = 25800.0;
+real dt = 600;
+int nTime = int(Tfinal/dt);
+real Pbound, Tbound;
+
+// ---------------- Pressure equation ----------------
+problem PressureStep(p,testp,solver=UMFPACK) =
+    int3d(Th3)( Mgas(pold, Told, Mmethane)/dt*p*testp
+              + Kcoef*( dx(p)*dx(testp)
+                       + dy(p)*dy(testp)
+                       + dz(p)*dz(testp) ) )
+  - int3d(Th3)( Mgas(pold, Told, Mmethane)/dt*pold*testp )
+  + on(1, p=Pbound)
+  + on(2, p=Pbound)
+  + on(3, p=Pbound);
+
+// ---------------- Heat conduction ----------------
+problem HeatStep(T,testT,solver=UMFPACK) =
+    int3d(Th3)( rhoCp/dt*T*testT
+              + kth*( dx(T)*dx(testT)
+                      + dy(T)*dy(testT)
+                      + dz(T)*dz(testT) ) )
+  - int3d(Th3)( rhoCp/dt*Told*testT )
+  + on(1, T=Tbound)
+  + on(2, T=Tbound)
+  + on(3, T=Tbound);
+
+// ---------------- Elasticity ----------------
+problem Elasticity([u1,u2,u3],[v1,v2,v3],solver=UMFPACK) =
+    int3d(Th3)( sigmaMacro(u1,u2,u3)' * eps(v1,v2,v3) )
+  - int3d(Th3)( alpha*p*(dx(v1)+dy(v2)+dz(v3)) )
+    // Pressure traction on boundaries
+  + int2d(Th3, 1)(Pbound * (N.x*v1 + N.y*v2 + N.z*v3))
+  + int2d(Th3, 2)(Pbound * (N.x*v1 + N.y*v2 + N.z*v3))
+  + int2d(Th3, 3)(Pbound * (N.x*v1 + N.y*v2 + N.z*v3));
+
+// ---------------- Fracture ----------------
+real TSTR = 5.0e6;
+
+// ---------------- Gradients ----------------
+
+real TVDref = 3500;
+real pGrad = Pgasref/TVDref;
+real TGrad = 0.03;
+real POOH = 5/60.0;
+
+// ---------------- Time loop ----------------
+real time = 0;
+
+
+for (int it = 1; it <= nTime; ++it)
+{
+    time += dt;
+
+    // Linear decay of boundary conditions
+    Pbound = Pinit - POOH*pGrad*time;
+    Tbound = Tinit - POOH*TGrad*time;
+
+    PressureStep;
+    HeatStep;
+    Elasticity;
+
+    // Compute stresses + fracture
+    sigxx = sigmaMacro(u1,u2,u3)[0];
+    sigyy = sigmaMacro(u1,u2,u3)[1];
+    sigzz = sigmaMacro(u1,u2,u3)[2];
+    sigxy = sigmaMacro(u1,u2,u3)[3];
+    sigyz = sigmaMacro(u1,u2,u3)[4];
+    sigxz = sigmaMacro(u1,u2,u3)[5];
+
+    for (int i=0; i<Th3.nv; ++i)
+    {
+        real sx  = sigxx[][i];
+        real sy  = sigyy[][i];
+        real sz  = sigzz[][i];
+        real sxy = sigxy[][i];
+        real syz = sigyz[][i];
+        real sxz = sigxz[][i];
+
+        sigmax[][i] = principalmax(sx,sy,sz,sxy,syz,sxz);
+        broken[][i] = (sigmax[][i] > TSTR) ? 1 : 0;
+    }
+
+    // Export VTK
+    int[int] vtuOrder=[1,1,1,1];
+    savevtk("coupled3d_T_Z_5m_per_min_0_01_mD"+it+".vtu", Th3,
+            p, T, sigmax, broken,
+            dataname = "pressure temperature sigma_max broken",
+            order=vtuOrder);
+    
+    cout << "Boundary pressure = " << Pbound << " , min(p) = " << p[].min << " , max(p) = " << p[].max << endl;
+    cout << "Boundary temperature = " << Tbound << " , min(T) = " << T[].min << " , max(T) = " << T[].max << endl;
+    cout << "Time = " << time << endl;
+
+    pold = p;
+    Told = T;
+}
+
+cout << "Simulation complete." << endl;
